@@ -39,15 +39,20 @@ func (l *Launcher) OpenAppWindow(targetURL string) (mode string, browserName str
 	l.lastOpenTime = time.Now()
 	l.mu.Unlock()
 
-	if bin := l.discoverAppBrowser(); bin != "" {
-		cmd := exec.Command(bin, "--app="+targetURL)
+	if bin, prefixArgs := l.discoverAppBrowser(); bin != "" {
+		args := append(append([]string{}, prefixArgs...), "--app="+targetURL)
+		cmd := exec.Command(bin, args...)
 		cmd.Env = os.Environ()
 		cmd.Stdin = nil
 		cmd.Stdout = nil
 		cmd.Stderr = nil
 		if err := cmd.Start(); err == nil {
 			go func() { _ = cmd.Wait() }()
-			return "app", filepath.Base(bin), nil
+			name := filepath.Base(bin)
+			if len(prefixArgs) > 0 {
+				name = prefixArgs[len(prefixArgs)-1]
+			}
+			return "app", name, nil
 		}
 	}
 
@@ -65,10 +70,10 @@ func (l *Launcher) OpenDefaultBrowser(targetURL string) error {
 	return openDefaultURLPlatform(targetURL)
 }
 
-func (l *Launcher) discoverAppBrowser() string {
+func (l *Launcher) discoverAppBrowser() (string, []string) {
 	if l.customPath != "" && filepath.IsAbs(l.customPath) {
 		if info, err := os.Stat(l.customPath); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return l.customPath
+			return l.customPath, nil
 		}
 	}
 	return discoverPlatformAppBrowser(l.loginPATH)

@@ -15,7 +15,7 @@ var macAppBrowserPaths = []string{
 	"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 }
 
-func discoverPlatformAppBrowser(loginPATH string) string {
+func discoverPlatformAppBrowser(loginPATH string) (string, []string) {
 	home, _ := os.UserHomeDir()
 	var candidates []string
 	if home != "" {
@@ -26,10 +26,13 @@ func discoverPlatformAppBrowser(loginPATH string) string {
 	candidates = append(candidates, macAppBrowserPaths...)
 	for _, c := range candidates {
 		if info, err := os.Stat(c); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return c
+			return c, nil
 		}
 	}
-	return findExecutableInPATH([]string{"chromium", "google-chrome", "brave", "msedge"}, loginPATH)
+	if bin := findExecutableInPATH([]string{"chromium", "google-chrome", "brave", "msedge"}, loginPATH); bin != "" {
+		return bin, nil
+	}
+	return "", nil
 }
 
 func openDefaultURLPlatform(targetURL string) error {
