@@ -1,0 +1,53 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache: true
+
+      - name: Test & Vet
+        run: |
+          go test ./...
+          go vet ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
+          bash -n packaging/install.sh
+
+      - name: Build Linux & macOS binaries (pure Go, zero cgo)
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          V="${VERSION#v}"
+          if [ -z "$V" ] || [ "$V" = "main" ]; then V="0.1.0-dev"; fi
+          LDFLAGS="-s -w -X main.Version=${V}"
+
+          GOOS=linux  GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="$LDFLAGS" -o dist/litepaseo-desktop-linux-amd64 ./cmd/litepaseo-desktop
+          GOOS=linux  GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="$LDFLAGS" -o dist/litepaseo-desktop-linux-arm64 ./cmd/litepaseo-desktop
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="$LDFLAGS" -o dist/litepaseo-desktop-darwin-arm64 ./cmd/litepaseo-desktop
+          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="$LDFLAGS" -o dist/litepaseo-desktop-darwin-amd64 ./cmd/litepaseo-desktop
+
+          (cd dist && sha256sum litepaseo-desktop-* > SHA256SUMS)
+          cp packaging/install.sh dist/install.sh
+          ls -lh dist/
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
