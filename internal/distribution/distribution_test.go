@@ -21,3 +21,13 @@ func TestRenderAppIconPNG(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderAppIconICNS(t *testing.T) {
+	data, err := RenderAppIconICNS()
+	if err != nil {
+		t.Fatalf("render icns: %v", err)
+	}
+	if len(data) < 16 || string(data[:4]) != "icns" {
+		t.Fatalf("invalid icns header: %x", data[:min(len(data), 8)])
+	}
+}

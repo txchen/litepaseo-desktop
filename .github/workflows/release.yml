@@ -34,7 +34,7 @@ jobs:
           mkdir -p dist
           V="${VERSION#v}"
           if [ -z "$V" ] || [ "$V" = "main" ]; then V="0.1.0-dev"; fi
-          LDFLAGS="-s -w -X main.Version=${V}"
+          LDFLAGS="-s -w -X main.Version=${V} -X 'github.com/nsgo-dev/nsgo/core.appID=dev.litepaseo.desktop' -X 'github.com/nsgo-dev/nsgo/core.appName=LitePaseo Desktop' -X 'github.com/nsgo-dev/nsgo/core.appVersion=${V}'"
 
           BUILD_FLAGS="-trimpath -buildvcs=false -tags nsgo_release,nsgo_noupdates"
 

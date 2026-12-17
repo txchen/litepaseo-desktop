@@ -53,16 +53,17 @@ func InstallUserSpace(paths platform.Paths, srcBinary, version string) error {
 		}
 	}
 
-	pngBytes, err := RenderAppIconPNG(256)
+	icnsBytes, err := RenderAppIconICNS()
 	if err != nil {
 		return err
 	}
-	if err := platform.WriteFileAtomic(filepath.Join(resDir, "AppIcon.png"), pngBytes, 0o644); err != nil {
+	if err := platform.WriteFileAtomic(filepath.Join(resDir, "AppIcon.icns"), icnsBytes, 0o644); err != nil {
 		return err
 	}
+	_ = os.Remove(filepath.Join(resDir, "AppIcon.png"))
 
 	if version == "" {
-		version = "0.1.1"
+		version = "0.1.2"
 	}
 	plist := FormatMacInfoPlist(version)
 	if err := platform.WriteFileAtomic(filepath.Join(bundleDir, "Contents", "Info.plist"), []byte(plist), 0o644); err != nil {
@@ -90,6 +91,8 @@ func FormatMacInfoPlist(version string) string {
 	<string>LitePaseo Desktop</string>
 	<key>CFBundleExecutable</key>
 	<string>litepaseo-desktop</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>dev.litepaseo.desktop</string>
 	<key>CFBundleName</key>

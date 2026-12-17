@@ -14,6 +14,11 @@ import (
 	"github.com/txchen/litepaseo-desktop/internal/platform"
 )
 
+const (
+	desktopAppID    = "dev.litepaseo.desktop"
+	desktopFileName = desktopAppID + ".desktop"
+)
+
 // InstallUserSpace installs the current binary into ~/.local/bin/litepaseo-desktop,
 // writes the desktop entry and hicolor PNG icons strictly in user space (zero sudo).
 func InstallUserSpace(paths platform.Paths, srcBinary, _ string) error {
@@ -50,7 +55,9 @@ func InstallUserSpace(paths platform.Paths, srcBinary, _ string) error {
 		return err
 	}
 
-	// Write hicolor PNG icons (48, 128, 256 px).
+	// Write hicolor PNG icons (48, 128, 256 px) and capture the absolute 256px icon path so GNOME
+	// renders the icon immediately even when ~/.local/share/icons/hicolor lacks an index.theme cache.
+	var icon256Path string
 	for _, sz := range []int{48, 128, 256} {
 		pngBytes, err := RenderAppIconPNG(sz)
 		if err != nil {
@@ -60,13 +67,20 @@ func InstallUserSpace(paths platform.Paths, srcBinary, _ string) error {
 		if err := os.MkdirAll(iconDir, 0o755); err != nil {
 			return err
 		}
-		if err := platform.WriteFileAtomic(filepath.Join(iconDir, "litepaseo-desktop.png"), pngBytes, 0o644); err != nil {
+		iconPath := filepath.Join(iconDir, desktopAppID+".png")
+		if err := platform.WriteFileAtomic(iconPath, pngBytes, 0o644); err != nil {
 			return err
+		}
+		if sz == 256 {
+			icon256Path = iconPath
 		}
 	}
 
-	desktopContent := FormatDesktopEntry(destBin)
-	desktopPath := filepath.Join(appsDir, "litepaseo-desktop.desktop")
+	// Remove older desktop filename from v0.1.0/v0.1.1 so the application menu has a single clean entry.
+	_ = os.Remove(filepath.Join(appsDir, "litepaseo-desktop.desktop"))
+
+	desktopContent := FormatDesktopEntry(destBin, icon256Path)
+	desktopPath := filepath.Join(appsDir, desktopFileName)
 	if err := platform.WriteFileAtomic(desktopPath, []byte(desktopContent), 0o644); err != nil {
 		return err
 	}
@@ -85,17 +99,23 @@ func UninstallUserSpace(paths platform.Paths) error {
 	}
 	dataHome := filepath.Dir(paths.DataDir)
 	_ = os.Remove(filepath.Join(paths.BinDir, "litepaseo-desktop"))
+	_ = os.Remove(filepath.Join(dataHome, "applications", desktopFileName))
 	_ = os.Remove(filepath.Join(dataHome, "applications", "litepaseo-desktop.desktop"))
 	for _, sz := range []int{48, 128, 256} {
-		_ = os.Remove(filepath.Join(dataHome, "icons", "hicolor", fmt.Sprintf("%dx%d", sz, sz), "apps", "litepaseo-desktop.png"))
+		iconDir := filepath.Join(dataHome, "icons", "hicolor", fmt.Sprintf("%dx%d", sz, sz), "apps")
+		_ = os.Remove(filepath.Join(iconDir, desktopAppID+".png"))
+		_ = os.Remove(filepath.Join(iconDir, "litepaseo-desktop.png"))
 	}
 	_ = exec.Command("update-desktop-database", filepath.Join(dataHome, "applications")).Run()
 	return nil
 }
 
 // FormatDesktopEntry returns a Freedesktop-compliant .desktop file for destBin.
-func FormatDesktopEntry(destBin string) string {
+func FormatDesktopEntry(destBin, iconPath string) string {
 	escapedExec := escapeDesktopExecArg(destBin)
+	if iconPath == "" {
+		iconPath = desktopAppID
+	}
 	return strings.Join([]string{
 		"[Desktop Entry]",
 		"Type=Application",
@@ -104,10 +124,11 @@ func FormatDesktopEntry(destBin string) string {
 		"Comment=Lightweight local desktop console for Paseo and LitePaseo",
 		"Exec=" + escapedExec,
 		"TryExec=" + destBin,
-		"Icon=litepaseo-desktop",
+		"Icon=" + iconPath,
 		"Terminal=false",
 		"Categories=Development;",
 		"StartupNotify=true",
+		"StartupWMClass=" + desktopAppID,
 		"",
 	}, "\n")
 }

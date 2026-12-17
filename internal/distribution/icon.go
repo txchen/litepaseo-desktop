@@ -2,11 +2,39 @@ package distribution
 
 import (
 	"bytes"
+	"encoding/binary"
 	"image"
 	"image/color"
 	"image/png"
 	"math"
 )
+
+// RenderAppIconICNS wraps 256x256 (ic08) and 512x512 (ic09) PNG icons in a valid macOS .icns container.
+func RenderAppIconICNS() ([]byte, error) {
+	png256, err := RenderAppIconPNG(256)
+	if err != nil {
+		return nil, err
+	}
+	png512, err := RenderAppIconPNG(512)
+	if err != nil {
+		return nil, err
+	}
+
+	var body bytes.Buffer
+	writeChunk := func(tag string, payload []byte) {
+		body.WriteString(tag)
+		_ = binary.Write(&body, binary.BigEndian, uint32(8+len(payload)))
+		body.Write(payload)
+	}
+	writeChunk("ic08", png256)
+	writeChunk("ic09", png512)
+
+	var out bytes.Buffer
+	out.WriteString("icns")
+	_ = binary.Write(&out, binary.BigEndian, uint32(8+body.Len()))
+	out.Write(body.Bytes())
+	return out.Bytes(), nil
+}
 
 // RenderAppIconPNG generates a crisp rounded-square LitePaseo Desktop icon PNG at size x size pixels.
 // Keeping icon generation self-contained avoids binary asset bloat while providing clean hicolor PNGs.
