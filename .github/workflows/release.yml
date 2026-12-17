@@ -36,10 +36,12 @@ jobs:
           if [ -z "$V" ] || [ "$V" = "main" ]; then V="0.1.0-dev"; fi
           LDFLAGS="-s -w -X main.Version=${V}"
 
-          GOOS=linux  GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="$LDFLAGS" -o dist/litepaseo-desktop-linux-amd64 ./cmd/litepaseo-desktop
-          GOOS=linux  GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="$LDFLAGS" -o dist/litepaseo-desktop-linux-arm64 ./cmd/litepaseo-desktop
-          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="$LDFLAGS" -o dist/litepaseo-desktop-darwin-arm64 ./cmd/litepaseo-desktop
-          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="$LDFLAGS" -o dist/litepaseo-desktop-darwin-amd64 ./cmd/litepaseo-desktop
+          BUILD_FLAGS="-trimpath -buildvcs=false -tags nsgo_release,nsgo_noupdates"
+
+          GOOS=linux  GOARCH=amd64 CGO_ENABLED=0 go build $BUILD_FLAGS -ldflags="$LDFLAGS" -o dist/litepaseo-desktop-linux-amd64 ./cmd/litepaseo-desktop
+          GOOS=linux  GOARCH=arm64 CGO_ENABLED=0 go build $BUILD_FLAGS -ldflags="$LDFLAGS" -o dist/litepaseo-desktop-linux-arm64 ./cmd/litepaseo-desktop
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build $BUILD_FLAGS -ldflags="$LDFLAGS" -o dist/litepaseo-desktop-darwin-arm64 ./cmd/litepaseo-desktop
+          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build $BUILD_FLAGS -ldflags="$LDFLAGS" -o dist/litepaseo-desktop-darwin-amd64 ./cmd/litepaseo-desktop
 
           (cd dist && sha256sum litepaseo-desktop-* > SHA256SUMS)
           cp packaging/install.sh dist/install.sh

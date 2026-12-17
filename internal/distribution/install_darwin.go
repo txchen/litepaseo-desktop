@@ -15,7 +15,7 @@ import (
 const macAppBundleName = "LitePaseo Desktop.app"
 
 // InstallUserSpace installs LitePaseo Desktop into ~/Applications/LitePaseo Desktop.app (zero sudo).
-func InstallUserSpace(paths platform.Paths, srcBinary string) error {
+func InstallUserSpace(paths platform.Paths, srcBinary, version string) error {
 	if os.Geteuid() == 0 {
 		return errors.New("refusing to install as root; run as your regular macOS user")
 	}
@@ -61,7 +61,10 @@ func InstallUserSpace(paths platform.Paths, srcBinary string) error {
 		return err
 	}
 
-	plist := FormatMacInfoPlist("0.1.0")
+	if version == "" {
+		version = "0.1.1"
+	}
+	plist := FormatMacInfoPlist(version)
 	if err := platform.WriteFileAtomic(filepath.Join(bundleDir, "Contents", "Info.plist"), []byte(plist), 0o644); err != nil {
 		return err
 	}

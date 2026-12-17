@@ -35,7 +35,7 @@ func main() {
 	}
 
 	if *installFlag {
-		if err := distribution.InstallUserSpace(paths, ""); err != nil {
+		if err := distribution.InstallUserSpace(paths, "", Version); err != nil {
 			fmt.Fprintf(os.Stderr, "install failed: %v\n", err)
 			os.Exit(1)
 		}

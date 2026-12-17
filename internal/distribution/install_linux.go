@@ -16,7 +16,7 @@ import (
 
 // InstallUserSpace installs the current binary into ~/.local/bin/litepaseo-desktop,
 // writes the desktop entry and hicolor PNG icons strictly in user space (zero sudo).
-func InstallUserSpace(paths platform.Paths, srcBinary string) error {
+func InstallUserSpace(paths platform.Paths, srcBinary, _ string) error {
 	if os.Geteuid() == 0 {
 		return errors.New("refusing to install as root; run as your regular user account (no sudo required)")
 	}
