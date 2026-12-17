@@ -3,27 +3,28 @@ package browser
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Launcher opens LitePaseo in a standalone Chromium-based --app window using the user's
-// existing browser profile, falling back to the system default browser.
+// Launcher opens LitePaseo in a standalone Chromium-based --app window,
+// falling back to the system default browser.
 type Launcher struct {
 	mu           sync.Mutex
 	lastOpenTime time.Time
 	customPath   string
 	loginPATH    string
+	profileDir   string
 	fallbackOpen func(string) error
 }
 
-func NewLauncher(customPath, loginPATH string, fallbackOpen func(string) error) *Launcher {
+func NewLauncher(customPath, loginPATH, profileDir string, fallbackOpen func(string) error) *Launcher {
 	return &Launcher{
 		customPath:   strings.TrimSpace(customPath),
 		loginPATH:    loginPATH,
+		profileDir:   strings.TrimSpace(profileDir),
 		fallbackOpen: fallbackOpen,
 	}
 }
@@ -39,21 +40,8 @@ func (l *Launcher) OpenAppWindow(targetURL string) (mode string, browserName str
 	l.lastOpenTime = time.Now()
 	l.mu.Unlock()
 
-	if bin, prefixArgs := l.discoverAppBrowser(); bin != "" {
-		args := append(append([]string{}, prefixArgs...), "--app="+targetURL)
-		cmd := exec.Command(bin, args...)
-		cmd.Env = os.Environ()
-		cmd.Stdin = nil
-		cmd.Stdout = nil
-		cmd.Stderr = nil
-		if err := cmd.Start(); err == nil {
-			go func() { _ = cmd.Wait() }()
-			name := filepath.Base(bin)
-			if len(prefixArgs) > 0 {
-				name = prefixArgs[len(prefixArgs)-1]
-			}
-			return "app", name, nil
-		}
+	if name, err := launchPlatformAppBrowser(l.customPath, l.loginPATH, l.profileDir, targetURL); err == nil && name != "" {
+		return "app", name, nil
 	}
 
 	if err := l.OpenDefaultBrowser(targetURL); err != nil {
@@ -68,15 +56,6 @@ func (l *Launcher) OpenDefaultBrowser(targetURL string) error {
 		return l.fallbackOpen(targetURL)
 	}
 	return openDefaultURLPlatform(targetURL)
-}
-
-func (l *Launcher) discoverAppBrowser() (string, []string) {
-	if l.customPath != "" && filepath.IsAbs(l.customPath) {
-		if info, err := os.Stat(l.customPath); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return l.customPath, nil
-		}
-	}
-	return discoverPlatformAppBrowser(l.loginPATH)
 }
 
 func findExecutableInPATH(names []string, pathEnv string) string {

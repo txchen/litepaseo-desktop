@@ -3,6 +3,7 @@
 package browser
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,7 +38,33 @@ var linuxFlatpakBrowserIDs = []string{
 	"io.github.ungoogled_software.ungoogled_chromium",
 }
 
-func discoverPlatformAppBrowser(loginPATH string) (string, []string) {
+func launchPlatformAppBrowser(customPath, loginPATH, _ string, targetURL string) (string, error) {
+	bin, prefixArgs := discoverPlatformAppBrowser(customPath, loginPATH)
+	if bin == "" {
+		return "", errors.New("no Chromium-based browser found")
+	}
+	args := append(append([]string{}, prefixArgs...), "--app="+targetURL)
+	cmd := exec.Command(bin, args...)
+	cmd.Env = os.Environ()
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	go func() { _ = cmd.Wait() }()
+	name := filepath.Base(bin)
+	if len(prefixArgs) > 0 {
+		name = prefixArgs[len(prefixArgs)-1]
+	}
+	return name, nil
+}
+
+func discoverPlatformAppBrowser(customPath, loginPATH string) (string, []string) {
+	if customPath != "" && filepath.IsAbs(customPath) && isExecutableFile(customPath) {
+		return customPath, nil
+	}
+
 	// 1. Native Chromium-family binaries on login PATH.
 	if bin := findExecutableInPATH(linuxAppBrowsers, loginPATH); bin != "" {
 		return bin, nil

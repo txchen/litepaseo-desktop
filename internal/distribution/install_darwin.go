@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 
 	"github.com/txchen/litepaseo-desktop/internal/platform"
@@ -63,12 +64,16 @@ func InstallUserSpace(paths platform.Paths, srcBinary, version string) error {
 	_ = os.Remove(filepath.Join(resDir, "AppIcon.png"))
 
 	if version == "" {
-		version = "0.1.2"
+		version = "0.1.4"
 	}
 	plist := FormatMacInfoPlist(version)
 	if err := platform.WriteFileAtomic(filepath.Join(bundleDir, "Contents", "Info.plist"), []byte(plist), 0o644); err != nil {
 		return err
 	}
+
+	// Best-effort clear quarantine and apply a free local ad-hoc signature for Apple Silicon.
+	_ = exec.Command("xattr", "-dr", "com.apple.quarantine", bundleDir).Run()
+	_ = exec.Command("codesign", "--force", "--deep", "--sign", "-", bundleDir).Run()
 	return nil
 }
 

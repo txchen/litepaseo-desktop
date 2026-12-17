@@ -62,7 +62,7 @@ func New(paths platform.Paths, settings config.Settings, events *platform.EventL
 		events:        events,
 		registryURL:   lpruntime.DefaultRegistryURL,
 		loginPATH:     loginPATH,
-		launcher:      browser.NewLauncher(settings.BrowserPath, loginPATH, fallbackOpen),
+		launcher:      browser.NewLauncher(settings.BrowserPath, loginPATH, filepath.Join(paths.DataDir, "browser-profile"), fallbackOpen),
 		state:         StateDiscover,
 		statusMessage: "Initializing...",
 		updateStatus:  UpdateUnchecked,
