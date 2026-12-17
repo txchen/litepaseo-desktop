@@ -1,0 +1,8 @@
+dist/
+bin/
+*.exe
+*.AppImage
+*.deb
+*.rpm
+*.dmg
+.DS_Store
