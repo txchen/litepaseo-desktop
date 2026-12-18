@@ -1,6 +1,6 @@
 # LitePaseo Desktop
 
-A lightweight native desktop launcher, lifecycle manager, and protocol-safe runtime updater for **LitePaseo** + **Paseo**, built with pure Go and [NSGo](https://nsgo.dev/) (v0.6.0).
+A lightweight native desktop launcher, lifecycle manager, and protocol-safe runtime updater for **LitePaseo** + **Paseo**, built with pure Go and [NSGo](https://nsgo.dev/) (v0.7.0).
 
 Supports **Linux** (tested on Fedora Workstation GNOME/Wayland) and **macOS** (Apple Silicon & Intel) — **zero `sudo`**, zero Electron, zero FUSE.
 

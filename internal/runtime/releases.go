@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,11 +9,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/txchen/litepaseo-desktop/internal/platform"
@@ -158,7 +163,7 @@ func FindStagedRelease(paths platform.Paths, pair PairSpec) (*Release, error) {
 
 // StageRelease installs the exact (litepaseo, @getpaseo/cli) pair into a fresh private directory
 // under D/releases/<id>/ without touching live services or user data.
-func StageRelease(ctx context.Context, paths platform.Paths, node NodeRuntime, pair PairSpec, registryURL string, onProgress func(string)) (*Release, error) {
+func StageRelease(ctx context.Context, paths platform.Paths, node NodeRuntime, pair PairSpec, registryURL string, onProgress func(ProgressEvent)) (*Release, error) {
 	if err := paths.EnsureBaseDirs(); err != nil {
 		return nil, err
 	}
@@ -199,18 +204,75 @@ func StageRelease(ctx context.Context, paths platform.Paths, node NodeRuntime, p
 		os.Environ(),
 		platform.PrependPATH(os.Getenv("PATH"), node.BinDir),
 		map[string]string{
-			"npm_config_cache":         paths.NPMCacheDir(),
-			"npm_config_registry":      registryURL,
-			"npm_config_audit":         "false",
-			"npm_config_fund":          "false",
+			"npm_config_cache":           paths.NPMCacheDir(),
+			"npm_config_registry":        registryURL,
+			"npm_config_audit":           "false",
+			"npm_config_fund":            "false",
 			"npm_config_update_notifier": "false",
 		},
 	)
 
-	if onProgress != nil {
-		onProgress(fmt.Sprintf("Resolving lockfile for LitePaseo %s + Paseo %s...", pair.LitePaseoVersion, pair.PaseoCLIVersion))
+	opStart := time.Now()
+	var completed []string
+	var lastEmit time.Time
+	emit := func(force bool, step int, label, detail string, pct float32, indeterminate bool) {
+		if onProgress == nil {
+			return
+		}
+		now := time.Now()
+		if !force && !lastEmit.IsZero() && now.Sub(lastEmit) < 100*time.Millisecond {
+			return
+		}
+		lastEmit = now
+		onProgress(ProgressEvent{
+			StepIndex:     step,
+			StepTotal:     4,
+			StepLabel:     label,
+			Detail:        detail,
+			Percent:       pct,
+			Indeterminate: indeterminate,
+			Elapsed:       now.Sub(opStart),
+			Completed:     append([]string(nil), completed...),
+		})
 	}
-	if err := runNPM(ctx, stageDir, node.NPMPath, npmEnv, "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"); err != nil {
+
+	// Step 1/4: Resolve lockfile
+	step1Start := time.Now()
+	var resolvedCount int
+	var lastResolvedPkg string
+	emitLockfile := func(force bool) {
+		pct := float32(2.0 + 18.0*(1.0-math.Exp(-float64(resolvedCount)/180.0)))
+		detail := fmt.Sprintf("Querying npm metadata for LitePaseo %s + Paseo %s...", pair.LitePaseoVersion, pair.PaseoCLIVersion)
+		if resolvedCount > 0 {
+			if lastResolvedPkg != "" {
+				detail = fmt.Sprintf("%d packages checked · %s", resolvedCount, lastResolvedPkg)
+			} else {
+				detail = fmt.Sprintf("%d packages checked", resolvedCount)
+			}
+		}
+		emit(force, 1, "Resolving dependencies", detail, pct, false)
+	}
+	emitLockfile(true)
+
+	if err := runNPMStreaming(
+		ctx,
+		stageDir,
+		node.NPMPath,
+		npmEnv,
+		[]string{"install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel=http"},
+		func(line string) {
+			if pkg, ok := parseLockfileProgressLine(line); ok {
+				resolvedCount++
+				if pkg != "" {
+					lastResolvedPkg = pkg
+				}
+				emitLockfile(false)
+			}
+		},
+		func() {
+			emitLockfile(true)
+		},
+	); err != nil {
 		return nil, fmt.Errorf("npm lockfile resolution failed: %w", err)
 	}
 
@@ -220,13 +282,142 @@ func StageRelease(ctx context.Context, paths platform.Paths, node NodeRuntime, p
 	}
 	lockHashBytes := sha256.Sum256(lockBytes)
 	lockHash := hex.EncodeToString(lockHashBytes[:])
-
-	if onProgress != nil {
-		onProgress(fmt.Sprintf("Installing LitePaseo %s + Paseo %s...", pair.LitePaseoVersion, pair.PaseoCLIVersion))
+	expectedPkgs := countLockfilePackages(lockBytes, runtime.GOOS, runtime.GOARCH)
+	step1Dur := time.Since(step1Start)
+	if expectedPkgs > 0 {
+		completed = append(completed, fmt.Sprintf("Resolved lockfile (%d packages · %s)", expectedPkgs, FormatDuration(step1Dur)))
+	} else {
+		completed = append(completed, fmt.Sprintf("Resolved lockfile (%s)", FormatDuration(step1Dur)))
 	}
-	if err := runNPM(ctx, stageDir, node.NPMPath, npmEnv, "ci", "--no-audit", "--no-fund"); err != nil {
+
+	// Step 2/4 & 3/4: Download/unpack packages and run install scripts via npm ci --prefer-offline
+	step2Start := time.Now()
+	var step3Start time.Time
+	var fetchedCount, cachedCount int
+	var lastPkg string
+	inScripts := false
+	activeScripts := map[string]string{}
+	var doneScripts int
+	var lastScript string
+
+	emitCI := func(force bool) {
+		if inScripts {
+			pct := float32(82.0 + math.Min(10.0, float64(doneScripts)*2.5))
+			activeLabel := lastScript
+			if len(activeScripts) > 0 {
+				// Pick a deterministic running script label to display.
+				keys := make([]string, 0, len(activeScripts))
+				for k := range activeScripts {
+					keys = append(keys, k)
+				}
+				slices.Sort(keys)
+				activeLabel = activeScripts[keys[0]]
+			}
+			var detail string
+			switch {
+			case activeLabel != "" && len(activeScripts) > 1:
+				detail = fmt.Sprintf("%s (+%d more) · %d finished", activeLabel, len(activeScripts)-1, doneScripts)
+			case activeLabel != "":
+				detail = fmt.Sprintf("%s · %d finished", activeLabel, doneScripts)
+			default:
+				detail = fmt.Sprintf("Finalizing install scripts (%d finished)...", doneScripts)
+			}
+			emit(force, 3, "Running native install scripts", detail, pct, false)
+			return
+		}
+
+		donePkgs := fetchedCount + cachedCount
+		var pct float32 = 22
+		if expectedPkgs > 0 {
+			frac := float64(donePkgs) / float64(expectedPkgs)
+			if frac > 1 {
+				frac = 1
+			}
+			pct = float32(22.0 + frac*58.0)
+		} else if donePkgs > 0 {
+			pct = float32(22.0 + 55.0*(1.0-math.Exp(-float64(donePkgs)/250.0)))
+		}
+
+		var detail string
+		if donePkgs == 0 {
+			if expectedPkgs > 0 {
+				detail = fmt.Sprintf("Preparing %d packages...", expectedPkgs)
+			} else {
+				detail = fmt.Sprintf("Installing LitePaseo %s + Paseo %s...", pair.LitePaseoVersion, pair.PaseoCLIVersion)
+			}
+		} else {
+			countPart := fmt.Sprintf("%d packages", donePkgs)
+			if expectedPkgs > 0 {
+				shown := min(donePkgs, expectedPkgs)
+				countPart = fmt.Sprintf("%d / %d packages", shown, expectedPkgs)
+			}
+			sourcePart := fmt.Sprintf("%d downloaded, %d cached", fetchedCount, cachedCount)
+			if lastPkg != "" {
+				detail = fmt.Sprintf("%s (%s) · %s", countPart, sourcePart, lastPkg)
+			} else {
+				detail = fmt.Sprintf("%s (%s)", countPart, sourcePart)
+			}
+		}
+		emit(force, 2, "Downloading & unpacking packages", detail, pct, false)
+	}
+	emitCI(true)
+
+	if err := runNPMStreaming(
+		ctx,
+		stageDir,
+		node.NPMPath,
+		npmEnv,
+		[]string{"ci", "--prefer-offline", "--no-audit", "--no-fund", "--loglevel=info"},
+		func(line string) {
+			ev := parseCIProgressLine(line)
+			switch ev.Kind {
+			case ciLineCacheHit:
+				cachedCount++
+				if ev.Package != "" {
+					lastPkg = ev.Package
+				}
+				emitCI(false)
+			case ciLineFetch:
+				fetchedCount++
+				if ev.Package != "" {
+					lastPkg = ev.Package
+				}
+				emitCI(false)
+			case ciLineScriptStart:
+				if !inScripts {
+					inScripts = true
+					step3Start = time.Now()
+					donePkgs := max(fetchedCount+cachedCount, expectedPkgs)
+					completed = append(completed, fmt.Sprintf("Unpacked %d packages (%d downloaded, %d cached · %s)",
+						donePkgs, fetchedCount, cachedCount, FormatDuration(step3Start.Sub(step2Start))))
+				}
+				activeScripts[ev.ScriptKey] = ev.ScriptLabel
+				lastScript = ev.ScriptLabel
+				emitCI(true)
+			case ciLineScriptDone:
+				delete(activeScripts, ev.ScriptKey)
+				doneScripts++
+				emitCI(true)
+			}
+		},
+		func() {
+			emitCI(true)
+		},
+	); err != nil {
 		return nil, fmt.Errorf("npm ci failed: %w", err)
 	}
+
+	if !inScripts {
+		donePkgs := max(fetchedCount+cachedCount, expectedPkgs)
+		completed = append(completed, fmt.Sprintf("Installed %d packages (%d downloaded, %d cached · %s)",
+			donePkgs, fetchedCount, cachedCount, FormatDuration(time.Since(step2Start))))
+	} else {
+		completed = append(completed, fmt.Sprintf("Ran %d install scripts (%s)", doneScripts, FormatDuration(time.Since(step3Start))))
+	}
+
+	// Step 4/4: Verify installed versions and binaries
+	step4Start := time.Now()
+	emit(true, 4, "Verifying staged binaries", fmt.Sprintf("Checking litepaseo %s & paseo %s...", pair.LitePaseoVersion, pair.PaseoCLIVersion), 95, false)
 
 	// Verify installed package versions and resolve entry JS paths.
 	lpEntry, lpVer, err := resolvePackageBin(stageDir, "litepaseo", "litepaseo")
@@ -246,9 +437,6 @@ func StageRelease(ctx context.Context, paths platform.Paths, node NodeRuntime, p
 	}
 
 	// Verify binaries respond to --version cleanly in an isolated temp home.
-	if onProgress != nil {
-		onProgress("Verifying staged binaries...")
-	}
 	if err := smokeTestStagedBinaries(ctx, stageDir, node, lpEntry, cliEntry); err != nil {
 		return nil, err
 	}
@@ -274,23 +462,230 @@ func StageRelease(ctx context.Context, paths platform.Paths, node NodeRuntime, p
 	_ = platform.SyncDir(paths.ReleasesDir())
 	cleanup = false
 
+	completed = append(completed, fmt.Sprintf("Verified staged binaries (%s)", FormatDuration(time.Since(step4Start))))
+	emit(true, 4, "Staged & verified", fmt.Sprintf("LitePaseo %s + Paseo %s ready (%s)", pair.LitePaseoVersion, pair.PaseoCLIVersion, FormatDuration(time.Since(opStart))), 100, false)
+
 	return &Release{Dir: finalDir, Manifest: manifest}, nil
 }
 
-func runNPM(ctx context.Context, dir, npmPath string, env []string, args ...string) error {
+func runNPMStreaming(
+	ctx context.Context,
+	dir, npmPath string,
+	env []string,
+	args []string,
+	onLine func(string),
+	onTick func(),
+) error {
 	cmd := exec.CommandContext(ctx, npmPath, args...)
 	cmd.Dir = dir
 	cmd.Env = env
 	cmd.Stdin = nil
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
+
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return err
+	}
+
+	var cbMu sync.Mutex
+	var tail []string
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		scanner := bufio.NewScanner(pr)
+		scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+		for scanner.Scan() {
+			line := scanner.Text()
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				continue
+			}
+			cbMu.Lock()
+			if len(tail) >= 20 {
+				tail = append(tail[1:], trimmed)
+			} else {
+				tail = append(tail, trimmed)
+			}
+			if onLine != nil {
+				onLine(trimmed)
+			}
+			cbMu.Unlock()
+		}
+	}()
+
+	stopTicker := make(chan struct{})
+	tickerDone := make(chan struct{})
+	go func() {
+		defer close(tickerDone)
+		if onTick == nil {
+			return
+		}
+		tk := time.NewTicker(time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopTicker:
+				return
+			case <-tk.C:
+				cbMu.Lock()
+				onTick()
+				cbMu.Unlock()
+			}
+		}
+	}()
+
+	waitErr := cmd.Wait()
+	_ = pw.Close()
+	<-scanDone
+	_ = pr.Close()
+	close(stopTicker)
+	<-tickerDone
+
+	if waitErr != nil {
+		msg := strings.TrimSpace(strings.Join(tail, "\n"))
 		if len(msg) > 400 {
 			msg = msg[len(msg)-400:]
 		}
-		return fmt.Errorf("%w: %s", err, msg)
+		return fmt.Errorf("%w: %s", waitErr, msg)
 	}
 	return nil
+}
+
+func parseLockfileProgressLine(line string) (pkg string, ok bool) {
+	if !strings.HasPrefix(line, "npm http ") {
+		return "", false
+	}
+	for _, field := range strings.Fields(line) {
+		if strings.HasPrefix(field, "https://") || strings.HasPrefix(field, "http://") {
+			return extractPackageFromRegistryURL(field), true
+		}
+		if idx := strings.Index(field, "@https://"); idx > 0 {
+			return field[:idx], true
+		}
+		if idx := strings.Index(field, "@http://"); idx > 0 {
+			return field[:idx], true
+		}
+	}
+	return "", true
+}
+
+type ciLineKind uint8
+
+const (
+	ciLineOther ciLineKind = iota
+	ciLineCacheHit
+	ciLineFetch
+	ciLineScriptStart
+	ciLineScriptDone
+)
+
+type ciProgressLine struct {
+	Kind        ciLineKind
+	Package     string
+	ScriptKey   string
+	ScriptLabel string
+}
+
+func parseCIProgressLine(line string) ciProgressLine {
+	if rest, ok := strings.CutPrefix(line, "npm http cache "); ok {
+		pkg := ""
+		if idx := strings.Index(rest, "@http"); idx > 0 {
+			pkg = rest[:idx]
+		} else {
+			for _, f := range strings.Fields(rest) {
+				if strings.HasPrefix(f, "https://") || strings.HasPrefix(f, "http://") {
+					pkg = extractPackageFromRegistryURL(f)
+					break
+				}
+			}
+		}
+		return ciProgressLine{Kind: ciLineCacheHit, Package: pkg}
+	}
+	if strings.HasPrefix(line, "npm http fetch ") {
+		pkg := ""
+		for _, f := range strings.Fields(line) {
+			if strings.HasPrefix(f, "https://") || strings.HasPrefix(f, "http://") {
+				pkg = extractPackageFromRegistryURL(f)
+				break
+			}
+		}
+		return ciProgressLine{Kind: ciLineFetch, Package: pkg}
+	}
+	if rest, ok := strings.CutPrefix(line, "npm info run "); ok {
+		fields := strings.Fields(rest)
+		if len(fields) >= 2 {
+			pkgVer := fields[0]
+			script := fields[1]
+			key := pkgVer + " " + script
+			label := fmt.Sprintf("%s (%s)", pkgVer, script)
+			if strings.Contains(rest, "{ code:") {
+				return ciProgressLine{Kind: ciLineScriptDone, ScriptKey: key, ScriptLabel: label}
+			}
+			return ciProgressLine{Kind: ciLineScriptStart, ScriptKey: key, ScriptLabel: label}
+		}
+	}
+	return ciProgressLine{Kind: ciLineOther}
+}
+
+// countLockfilePackages estimates the number of packages npm ci will install on
+// the current OS/arch by filtering package-lock.json entries with os/cpu constraints.
+func countLockfilePackages(lockBytes []byte, goos, goarch string) int {
+	var raw struct {
+		Packages map[string]struct {
+			OS  []string `json:"os"`
+			CPU []string `json:"cpu"`
+		} `json:"packages"`
+	}
+	if err := json.Unmarshal(lockBytes, &raw); err != nil || len(raw.Packages) == 0 {
+		return 0
+	}
+	npmOS := goos
+	if npmOS == "windows" {
+		npmOS = "win32"
+	}
+	npmCPU := goarch
+	if npmCPU == "amd64" {
+		npmCPU = "x64"
+	}
+	count := 0
+	for k, entry := range raw.Packages {
+		if k == "" {
+			continue
+		}
+		if !matchesNPMConstraint(entry.OS, npmOS) || !matchesNPMConstraint(entry.CPU, npmCPU) {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+func matchesNPMConstraint(constraints []string, target string) bool {
+	if len(constraints) == 0 {
+		return true
+	}
+	hasPositive := false
+	matchedPositive := false
+	for _, c := range constraints {
+		if strings.HasPrefix(c, "!") {
+			if strings.TrimPrefix(c, "!") == target {
+				return false
+			}
+			continue
+		}
+		hasPositive = true
+		if c == target {
+			matchedPositive = true
+		}
+	}
+	if hasPositive {
+		return matchedPositive
+	}
+	return true
 }
 
 func resolvePackageBin(releaseDir, pkgName, binKey string) (relPath string, version string, err error) {

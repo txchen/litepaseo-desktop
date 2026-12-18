@@ -71,7 +71,7 @@ type NodeRuntime struct {
 }
 
 // EnsureNode locates a compatible host Node >=24.11.0 or bootstraps the pinned private Node 24 LTS.
-func EnsureNode(ctx context.Context, paths platform.Paths, loginPATH string, onProgress func(string)) (NodeRuntime, error) {
+func EnsureNode(ctx context.Context, paths platform.Paths, loginPATH string, onProgress func(ProgressEvent)) (NodeRuntime, error) {
 	// 1. Reuse already-installed private Node if present and healthy (works offline).
 	spec, hasSpec := pinnedNodeSpecs[runtime.GOOS+"/"+runtime.GOARCH]
 	if hasSpec {
@@ -184,31 +184,72 @@ func SatisfiesMinNodeVersion(raw string) bool {
 	return pat >= MinNodePatch
 }
 
-func bootstrapPrivateNode(ctx context.Context, paths platform.Paths, spec nodeArchiveSpec, onProgress func(string)) (NodeRuntime, error) {
+func bootstrapPrivateNode(ctx context.Context, paths platform.Paths, spec nodeArchiveSpec, onProgress func(ProgressEvent)) (NodeRuntime, error) {
 	if err := paths.EnsureBaseDirs(); err != nil {
 		return NodeRuntime{}, err
 	}
 	destDir := filepath.Join(paths.NodeDir(), "v"+PinnedNodeVersion+"-"+spec.PlatformTag)
 	archivePath := filepath.Join(paths.DownloadsDir(), spec.Filename)
-	url := fmt.Sprintf("https://nodejs.org/dist/v%s/%s", PinnedNodeVersion, spec.Filename)
+	rawURL := fmt.Sprintf("https://nodejs.org/dist/v%s/%s", PinnedNodeVersion, spec.Filename)
 
-	if onProgress != nil {
-		onProgress(fmt.Sprintf("Downloading Node.js v%s (%s)...", PinnedNodeVersion, spec.PlatformTag))
+	opStart := time.Now()
+	var completed []string
+	emit := func(step int, label, detail string, pct float32, indeterminate bool) {
+		if onProgress == nil {
+			return
+		}
+		onProgress(ProgressEvent{
+			StepIndex:     step,
+			StepTotal:     3,
+			StepLabel:     label,
+			Detail:        detail,
+			Percent:       pct,
+			Indeterminate: indeterminate,
+			Elapsed:       time.Since(opStart),
+			Completed:     append([]string(nil), completed...),
+		})
 	}
 
 	needDownload := true
 	if verifyFileSHA256(archivePath, spec.SHA256) == nil {
 		needDownload = false
+		completed = append(completed, fmt.Sprintf("Reused cached Node.js v%s archive", PinnedNodeVersion))
 	}
 	if needDownload {
-		if err := downloadFileVerified(ctx, url, archivePath, spec.SHA256); err != nil {
+		stepStart := time.Now()
+		emit(1, fmt.Sprintf("Downloading Node.js v%s", PinnedNodeVersion), fmt.Sprintf("Connecting to nodejs.org (%s)...", spec.PlatformTag), 0, true)
+		var lastReport time.Time
+		if err := downloadFileVerified(ctx, rawURL, archivePath, spec.SHA256, func(readBytes, totalBytes int64) {
+			now := time.Now()
+			if !lastReport.IsZero() && now.Sub(lastReport) < 120*time.Millisecond && (totalBytes <= 0 || readBytes < totalBytes) {
+				return
+			}
+			lastReport = now
+			elapsedSec := now.Sub(stepStart).Seconds()
+			speed := ""
+			if elapsedSec > 0.2 {
+				speed = fmt.Sprintf(" · %s/s", FormatBytes(int64(float64(readBytes)/elapsedSec)))
+			}
+			if totalBytes > 0 {
+				frac := float64(readBytes) / float64(totalBytes)
+				if frac > 1 {
+					frac = 1
+				}
+				pct := float32(frac * 70.0)
+				detail := fmt.Sprintf("%s / %s (%.0f%%)%s", FormatBytes(readBytes), FormatBytes(totalBytes), frac*100, speed)
+				emit(1, fmt.Sprintf("Downloading Node.js v%s", PinnedNodeVersion), detail, pct, false)
+			} else {
+				detail := fmt.Sprintf("%s downloaded%s", FormatBytes(readBytes), speed)
+				emit(1, fmt.Sprintf("Downloading Node.js v%s", PinnedNodeVersion), detail, 35, true)
+			}
+		}); err != nil {
 			return NodeRuntime{}, fmt.Errorf("download Node.js v%s: %w", PinnedNodeVersion, err)
 		}
+		completed = append(completed, fmt.Sprintf("Downloaded & verified Node.js v%s (%s)", PinnedNodeVersion, FormatDuration(time.Since(stepStart))))
 	}
 
-	if onProgress != nil {
-		onProgress(fmt.Sprintf("Extracting Node.js v%s...", PinnedNodeVersion))
-	}
+	extractStart := time.Now()
+	emit(2, fmt.Sprintf("Extracting Node.js v%s", PinnedNodeVersion), fmt.Sprintf("Unpacking %s...", spec.Filename), 75, false)
 
 	stageDir, err := os.MkdirTemp(paths.NodeDir(), ".stage-node-*")
 	if err != nil {
@@ -230,12 +271,15 @@ func bootstrapPrivateNode(ctx context.Context, paths platform.Paths, spec nodeAr
 			return NodeRuntime{}, err
 		}
 	}
+	completed = append(completed, fmt.Sprintf("Extracted Node.js v%s (%s)", PinnedNodeVersion, FormatDuration(time.Since(extractStart))))
 
 	// Official Node archives unpack a single top-level directory: node-v<V>-<platform>
 	topDir := filepath.Join(stageDir, strings.TrimSuffix(strings.TrimSuffix(spec.Filename, ".tar.xz"), ".tar.gz"))
 	if _, err := os.Stat(filepath.Join(topDir, "bin", "node")); err != nil {
 		return NodeRuntime{}, fmt.Errorf("unexpected Node archive layout: missing bin/node")
 	}
+
+	emit(3, fmt.Sprintf("Verifying Node.js v%s", PinnedNodeVersion), "Checking node and npm binaries...", 94, false)
 
 	// Probe extracted Node before promoting.
 	if _, err := probeNodeBinDir(ctx, filepath.Join(topDir, "bin"), true); err != nil {
@@ -253,7 +297,25 @@ func bootstrapPrivateNode(ctx context.Context, paths platform.Paths, spec nodeAr
 	return probeNodeBinDir(ctx, filepath.Join(destDir, "bin"), true)
 }
 
-func downloadFileVerified(ctx context.Context, url, destPath, expectedSHA256 string) error {
+type progressReader struct {
+	r        io.Reader
+	total    int64
+	read     int64
+	onUpdate func(readBytes, totalBytes int64)
+}
+
+func (pr *progressReader) Read(p []byte) (int, error) {
+	n, err := pr.r.Read(p)
+	if n > 0 {
+		pr.read += int64(n)
+		if pr.onUpdate != nil {
+			pr.onUpdate(pr.read, pr.total)
+		}
+	}
+	return n, err
+}
+
+func downloadFileVerified(ctx context.Context, url, destPath, expectedSHA256 string, onBytes func(readBytes, totalBytes int64)) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -283,7 +345,11 @@ func downloadFileVerified(ctx context.Context, url, destPath, expectedSHA256 str
 	h := sha256.New()
 	// Cap archive size at 128 MiB as safety limit.
 	const maxBytes = 128 << 20
-	if _, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, maxBytes+1)); err != nil {
+	var src io.Reader = io.LimitReader(resp.Body, maxBytes+1)
+	if onBytes != nil {
+		src = &progressReader{r: src, total: resp.ContentLength, onUpdate: onBytes}
+	}
+	if _, err := io.Copy(io.MultiWriter(tmp, h), src); err != nil {
 		_ = tmp.Close()
 		return err
 	}

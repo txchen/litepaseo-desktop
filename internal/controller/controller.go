@@ -28,26 +28,28 @@ type Controller struct {
 	// Single mutation lock serializes startup, switch, rollback, and shutdown.
 	opMu sync.Mutex
 
-	mu               sync.RWMutex
-	state            AppState
-	statusMessage    string
-	errorMessage     string
-	localURL         string
-	totpRequired     bool
-	node             lpruntime.NodeRuntime
-	currentRel       *lpruntime.Release
-	previousRel      *lpruntime.Release
-	stagedRel        *lpruntime.Release
-	paseoInfo        ServiceInfo
-	litepaseoInfo    ServiceInfo
-	paseoProc        *platform.ManagedProcess
-	litepaseoProc    *platform.ManagedProcess
-	updateStatus     UpdateStatus
-	updateDetail     string
-	busyWarning      string
-	lastCheckedAt    time.Time
-	openedOnce       bool
-	shuttingDown     bool
+	mu             sync.RWMutex
+	state          AppState
+	statusMessage  string
+	errorMessage   string
+	opProgress     ProgressInfo
+	localURL       string
+	totpRequired   bool
+	node           lpruntime.NodeRuntime
+	currentRel     *lpruntime.Release
+	previousRel    *lpruntime.Release
+	stagedRel      *lpruntime.Release
+	paseoInfo      ServiceInfo
+	litepaseoInfo  ServiceInfo
+	paseoProc      *platform.ManagedProcess
+	litepaseoProc  *platform.ManagedProcess
+	updateStatus   UpdateStatus
+	updateDetail   string
+	updateProgress ProgressInfo
+	busyWarning    string
+	lastCheckedAt  time.Time
+	openedOnce     bool
+	shuttingDown   bool
 
 	bgCancel context.CancelFunc
 	subsMu   sync.Mutex
@@ -108,10 +110,16 @@ func (c *Controller) Snapshot() Snapshot {
 	canOpen := c.localURL != "" && (c.state == StateReady || (c.state == StateNeedsAttention && c.litepaseoInfo.Healthy))
 	canCheck := c.state == StateReady && c.updateStatus != UpdateChecking && c.updateStatus != UpdateStaging
 
+	opProg := c.opProgress
+	opProg.Completed = append([]string(nil), c.opProgress.Completed...)
+	updProg := c.updateProgress
+	updProg.Completed = append([]string(nil), c.updateProgress.Completed...)
+
 	return Snapshot{
 		State:            c.state,
 		StatusMessage:    c.statusMessage,
 		ErrorMessage:     c.errorMessage,
+		OpProgress:       opProg,
 		LocalURL:         c.localURL,
 		TOTPRequired:     c.totpRequired,
 		NodeVersion:      c.node.Version,
@@ -120,6 +128,7 @@ func (c *Controller) Snapshot() Snapshot {
 		LitePaseo:        c.litepaseoInfo,
 		UpdateStatus:     c.updateStatus,
 		UpdateDetail:     c.updateDetail,
+		UpdateProgress:   updProg,
 		StagedPair:       stagedPair,
 		CanApply:         canApply,
 		CanRollback:      canRollback,
@@ -150,6 +159,19 @@ func (c *Controller) setState(st AppState, msg, errMsg string) {
 	c.state = st
 	c.statusMessage = msg
 	c.errorMessage = errMsg
+	if st == StateReady || st == StateNeedsAttention || st == StateStopping {
+		c.opProgress = ProgressInfo{}
+	}
+	c.mu.Unlock()
+	c.emit()
+}
+
+func (c *Controller) setOpProgress(st AppState, msg string, prog ProgressInfo) {
+	c.mu.Lock()
+	c.state = st
+	c.statusMessage = msg
+	c.errorMessage = ""
+	c.opProgress = prog
 	c.mu.Unlock()
 	c.emit()
 }
@@ -203,10 +225,19 @@ func (c *Controller) runStartup(ctx context.Context) {
 	}
 
 	// Step 2: Prepare Node + verified current release (or bootstrap first release).
-	c.setState(StatePrepare, "Preparing runtime...", "")
-	node, err := lpruntime.EnsureNode(ctx, c.paths, c.loginPATH, func(msg string) {
-		c.setState(StatePrepare, msg, "")
-		c.events.Infof("%s", msg)
+	c.setOpProgress(StatePrepare, "Preparing Node.js runtime...", ProgressInfo{
+		Active:        true,
+		StepLabel:     "Checking Node.js runtime",
+		Detail:        "Looking for Node >= 24.11.0...",
+		Indeterminate: true,
+	})
+	lastNodeStep := -1
+	node, err := lpruntime.EnsureNode(ctx, c.paths, c.loginPATH, func(ev lpruntime.ProgressEvent) {
+		c.setOpProgress(StatePrepare, fmt.Sprintf("Setting up Node.js v%s...", lpruntime.PinnedNodeVersion), progressFromRuntime(ev))
+		if ev.StepIndex != lastNodeStep {
+			lastNodeStep = ev.StepIndex
+			c.events.Infof("%s", ev.Summary())
+		}
 	})
 	if err != nil {
 		c.failAttention(fmt.Sprintf("Node.js setup failed: %v", err))
@@ -378,7 +409,12 @@ func (c *Controller) ensureCurrentRelease(ctx context.Context, node lpruntime.No
 		return rel, nil
 	}
 
-	c.setState(StatePrepare, "Resolving latest compatible LitePaseo + Paseo...", "")
+	c.setOpProgress(StatePrepare, "Resolving latest compatible LitePaseo + Paseo...", ProgressInfo{
+		Active:        true,
+		StepLabel:     "Checking npm registry",
+		Detail:        "Resolving protocol-compatible versions...",
+		Indeterminate: true,
+	})
 	pair, err := lpruntime.ResolveCompatibleLatest(ctx, c.registryURL, c.settings.PinnedLitePaseoVersion)
 	if err != nil {
 		return nil, err
@@ -386,9 +422,13 @@ func (c *Controller) ensureCurrentRelease(ctx context.Context, node lpruntime.No
 	c.events.Infof("Resolved compatible pair: litepaseo@%s + @getpaseo/cli@%s (protocol %s)",
 		pair.LitePaseoVersion, pair.PaseoCLIVersion, pair.ProtocolVersion)
 
-	rel, err := lpruntime.StageRelease(ctx, c.paths, node, pair, c.registryURL, func(msg string) {
-		c.setState(StatePrepare, msg, "")
-		c.events.Infof("%s", msg)
+	lastStep := -1
+	rel, err := lpruntime.StageRelease(ctx, c.paths, node, pair, c.registryURL, func(ev lpruntime.ProgressEvent) {
+		c.setOpProgress(StatePrepare, fmt.Sprintf("Installing LitePaseo %s + Paseo %s...", pair.LitePaseoVersion, pair.PaseoCLIVersion), progressFromRuntime(ev))
+		if ev.StepIndex != lastStep {
+			lastStep = ev.StepIndex
+			c.events.Infof("%s", ev.Summary())
+		}
 	})
 	if err != nil {
 		return nil, err
@@ -742,7 +782,13 @@ func (c *Controller) CheckForUpdatesAsync() {
 		curPair := c.currentRel.Manifest.Pair
 		node := c.node
 		c.updateStatus = UpdateChecking
-		c.updateDetail = "Checking npm registry..."
+		c.updateDetail = "Checking npm registry for protocol-compatible versions..."
+		c.updateProgress = ProgressInfo{
+			Active:        true,
+			StepLabel:     "Checking npm registry",
+			Detail:        fmt.Sprintf("Current: LitePaseo %s + Paseo %s", curPair.LitePaseoVersion, curPair.PaseoCLIVersion),
+			Indeterminate: true,
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		c.bgCancel = cancel
 		c.mu.Unlock()
@@ -760,6 +806,7 @@ func (c *Controller) CheckForUpdatesAsync() {
 			c.mu.Lock()
 			c.updateStatus = UpdateFailed
 			c.updateDetail = fmt.Sprintf("Check failed: %v", err)
+			c.updateProgress = ProgressInfo{}
 			c.lastCheckedAt = time.Now()
 			c.mu.Unlock()
 			c.events.Warnf("Update check failed: %v", err)
@@ -771,6 +818,7 @@ func (c *Controller) CheckForUpdatesAsync() {
 			c.mu.Lock()
 			c.updateStatus = UpdateUpToDate
 			c.updateDetail = fmt.Sprintf("Up to date (LitePaseo %s + Paseo %s)", curPair.LitePaseoVersion, curPair.PaseoCLIVersion)
+			c.updateProgress = ProgressInfo{}
 			c.lastCheckedAt = time.Now()
 			c.mu.Unlock()
 			c.emit()
@@ -781,29 +829,48 @@ func (c *Controller) CheckForUpdatesAsync() {
 			c.mu.Lock()
 			c.updateStatus = UpdateFailed
 			c.updateDetail = fmt.Sprintf("Skipped quarantined release %s (%s)", pair.LitePaseoVersion, reason)
+			c.updateProgress = ProgressInfo{}
 			c.lastCheckedAt = time.Now()
 			c.mu.Unlock()
 			c.emit()
 			return
 		}
 
+		targetHeader := fmt.Sprintf("LitePaseo %s → %s · Paseo %s → %s",
+			curPair.LitePaseoVersion, pair.LitePaseoVersion, curPair.PaseoCLIVersion, pair.PaseoCLIVersion)
 		c.mu.Lock()
 		c.updateStatus = UpdateStaging
-		c.updateDetail = fmt.Sprintf("Downloading LitePaseo %s + Paseo %s...", pair.LitePaseoVersion, pair.PaseoCLIVersion)
+		c.updateDetail = targetHeader
+		c.updateProgress = ProgressInfo{
+			Active:        true,
+			StepIndex:     1,
+			StepTotal:     4,
+			StepLabel:     "Preparing update workspace",
+			Detail:        targetHeader,
+			Percent:       1,
+			Indeterminate: false,
+		}
 		c.mu.Unlock()
 		c.emit()
 		c.events.Infof("Staging update in background: LitePaseo %s + Paseo %s", pair.LitePaseoVersion, pair.PaseoCLIVersion)
 
-		staged, err := lpruntime.StageRelease(ctx, c.paths, node, pair, c.registryURL, func(msg string) {
+		lastStep := -1
+		staged, err := lpruntime.StageRelease(ctx, c.paths, node, pair, c.registryURL, func(ev lpruntime.ProgressEvent) {
 			c.mu.Lock()
-			c.updateDetail = msg
+			c.updateDetail = targetHeader
+			c.updateProgress = progressFromRuntime(ev)
 			c.mu.Unlock()
+			if ev.StepIndex != lastStep {
+				lastStep = ev.StepIndex
+				c.events.Infof("Update: %s", ev.Summary())
+			}
 			c.emit()
 		})
 		if err != nil {
 			c.mu.Lock()
 			c.updateStatus = UpdateFailed
 			c.updateDetail = fmt.Sprintf("Background download failed: %v", err)
+			c.updateProgress = ProgressInfo{}
 			c.lastCheckedAt = time.Now()
 			c.mu.Unlock()
 			c.events.Warnf("Background update staging failed: %v", err)
@@ -816,6 +883,7 @@ func (c *Controller) CheckForUpdatesAsync() {
 		c.updateStatus = UpdateStaged
 		c.updateDetail = fmt.Sprintf("Ready: LitePaseo %s + Paseo %s (applies next launch or click Apply)",
 			pair.LitePaseoVersion, pair.PaseoCLIVersion)
+		c.updateProgress = ProgressInfo{}
 		c.lastCheckedAt = time.Now()
 		c.mu.Unlock()
 		c.events.Infof("Update staged: %s (LitePaseo %s + Paseo %s)", staged.Manifest.ID, pair.LitePaseoVersion, pair.PaseoCLIVersion)
@@ -864,19 +932,37 @@ func (c *Controller) RollbackAsync() {
 }
 
 func (c *Controller) switchToRelease(ctx context.Context, node lpruntime.NodeRuntime, oldRel, targetRel *lpruntime.Release, label string) {
+	switchStart := time.Now()
+	var completed []string
+	title := fmt.Sprintf("Applying %s to LitePaseo %s + Paseo %s...",
+		label, targetRel.Manifest.Pair.LitePaseoVersion, targetRel.Manifest.Pair.PaseoCLIVersion)
+	reportStep := func(step int, stepLabel, detail string, pct float32) {
+		c.setOpProgress(StateSwitching, title, ProgressInfo{
+			Active:    true,
+			StepIndex: step,
+			StepTotal: 6,
+			StepLabel: stepLabel,
+			Detail:    detail,
+			Percent:   pct,
+			Elapsed:   time.Since(switchStart),
+			Completed: append([]string(nil), completed...),
+		})
+	}
+
 	// Activity gate before stopping Paseo.
+	reportStep(1, "Checking active Paseo agents", "Ensuring no coding agents will be interrupted...", 10)
 	act := services.CheckPaseoActivity(ctx, node, oldRel, c.paths.PaseoHome, c.loginPATH)
 	if !act.SafeToStop {
 		c.mu.Lock()
 		c.updateStatus = UpdateDeferred
 		c.updateDetail = fmt.Sprintf("Deferred %s: %s", label, act.Reason)
 		c.mu.Unlock()
+		c.setState(StateReady, fmt.Sprintf("Running at %s", c.localURL), "")
 		c.events.Warnf("Deferred %s because Paseo is busy: %s", label, act.Reason)
-		c.emit()
 		return
 	}
+	completed = append(completed, "Verified no active agents")
 
-	c.setState(StateSwitching, fmt.Sprintf("Applying %s to LitePaseo %s...", label, targetRel.Manifest.Pair.LitePaseoVersion), "")
 	_ = lpruntime.WriteTransaction(c.paths, lpruntime.Transaction{
 		OldID: oldRel.Manifest.ID,
 		NewID: targetRel.Manifest.ID,
@@ -884,10 +970,12 @@ func (c *Controller) switchToRelease(ctx context.Context, node lpruntime.NodeRun
 	})
 
 	// 1. Stop owned LitePaseo first.
+	reportStep(2, "Stopping LitePaseo server", fmt.Sprintf("Gracefully stopping v%s...", oldRel.Manifest.Pair.LitePaseoVersion), 25)
 	if err := c.stopManagedLitePaseo(); err != nil {
 		c.failAttention(fmt.Sprintf("Could not stop LitePaseo cleanly for %s: %v", label, err))
 		return
 	}
+	completed = append(completed, fmt.Sprintf("Stopped LitePaseo v%s", oldRel.Manifest.Pair.LitePaseoVersion))
 
 	// Recheck activity gate before stopping Paseo.
 	act2 := services.CheckPaseoActivity(ctx, node, oldRel, c.paths.PaseoHome, c.loginPATH)
@@ -910,12 +998,15 @@ func (c *Controller) switchToRelease(ctx context.Context, node lpruntime.NodeRun
 	}
 
 	// 2. Stop owned Paseo.
+	reportStep(3, "Stopping Paseo daemon", fmt.Sprintf("Gracefully stopping v%s...", oldRel.Manifest.Pair.PaseoCLIVersion), 42)
 	if err := c.stopManagedPaseo(); err != nil {
 		c.failAttention(fmt.Sprintf("Could not stop Paseo daemon cleanly for %s: %v", label, err))
 		return
 	}
+	completed = append(completed, fmt.Sprintf("Stopped Paseo v%s", oldRel.Manifest.Pair.PaseoCLIVersion))
 
 	// 3. Atomically flip current -> targetRel.
+	reportStep(4, "Switching active release", fmt.Sprintf("Activating %s...", targetRel.Manifest.ID), 55)
 	if err := lpruntime.SwitchCurrentPointer(c.paths, oldRel.Manifest.ID, targetRel.Manifest.ID); err != nil {
 		c.failAttention(fmt.Sprintf("Failed to switch release symlink: %v", err))
 		return
@@ -925,6 +1016,7 @@ func (c *Controller) switchToRelease(ctx context.Context, node lpruntime.NodeRun
 		NewID: targetRel.Manifest.ID,
 		Phase: lpruntime.TxPhaseVerifying,
 	})
+	completed = append(completed, "Switched active release pointer")
 
 	c.mu.Lock()
 	c.currentRel = targetRel
@@ -932,11 +1024,15 @@ func (c *Controller) switchToRelease(ctx context.Context, node lpruntime.NodeRun
 	c.mu.Unlock()
 
 	// 4. Start new pair and verify.
+	reportStep(5, "Starting Paseo daemon", fmt.Sprintf("Launching Paseo v%s and waiting for ready...", targetRel.Manifest.Pair.PaseoCLIVersion), 70)
 	ep, err := c.startAndWaitPaseo(ctx, node, targetRel)
 	if err != nil {
 		c.tryRollbackAfterStartFailure(ctx, node, err)
 		return
 	}
+	completed = append(completed, fmt.Sprintf("Started Paseo v%s", targetRel.Manifest.Pair.PaseoCLIVersion))
+
+	reportStep(6, "Starting & verifying LitePaseo", fmt.Sprintf("Launching LitePaseo v%s and running health check...", targetRel.Manifest.Pair.LitePaseoVersion), 88)
 	localURL, totp, err := c.startAndVerifyLitePaseo(ctx, node, targetRel, ep)
 	if err != nil {
 		c.tryRollbackAfterStartFailure(ctx, node, err)

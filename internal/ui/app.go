@@ -11,6 +11,7 @@ import (
 	"github.com/nsgo-dev/nsgo/ui"
 
 	"github.com/txchen/litepaseo-desktop/internal/controller"
+	lpruntime "github.com/txchen/litepaseo-desktop/internal/runtime"
 )
 
 // Run launches the native NSGo control window (GTK 4 on Linux, AppKit on macOS).
@@ -139,7 +140,7 @@ func Run(ctrl *controller.Controller, version string, onReadyWindow func(showFn 
 		})
 
 		ctrl.StartAsync()
-	}, nsgo.WindowSize(480, 560), nsgo.InstanceKey("dev.litepaseo.desktop"))
+	}, nsgo.WindowSize(500, 620), nsgo.InstanceKey("dev.litepaseo.desktop"))
 }
 
 func renderControlWindow(
@@ -271,6 +272,14 @@ func renderControlWindow(
 								},
 							},
 							core.Show{
+								When: func() bool { return snapSig.Get().OpProgress.Active },
+								Then: func(cx *core.Scope) core.Node {
+									return renderProgressPanel(colors, func() controller.ProgressInfo {
+										return snapSig.Get().OpProgress
+									})
+								},
+							},
+							core.Show{
 								When: func() bool { return snapSig.Get().ErrorMessage != "" },
 								Then: func(cx *core.Scope) core.Node {
 									return core.Text{
@@ -394,6 +403,14 @@ func renderControlWindow(
 											return ui.TypeCaption.Merge(core.Style{Color: colors.Text()})
 										},
 									}
+								},
+							},
+							core.Show{
+								When: func() bool { return snapSig.Get().UpdateProgress.Active },
+								Then: func(cx *core.Scope) core.Node {
+									return renderProgressPanel(colors, func() controller.ProgressInfo {
+										return snapSig.Get().UpdateProgress
+									})
 								},
 							},
 							core.View{
@@ -579,6 +596,136 @@ func serviceRow(cx *core.Scope, colors ui.Colors, name string, get func() contro
 						c = colors.Up()
 					}
 					return ui.TypeCaption.Merge(core.Style{Color: c, FontWeight: core.FontWeightSemibold})
+				},
+			},
+		},
+	}
+}
+
+func renderProgressPanel(colors ui.Colors, get func() controller.ProgressInfo) core.Node {
+	return core.View{
+		StyleFunc: func() core.Style {
+			return core.Style{
+				Padding:      core.All(10),
+				CornerRadius: 8,
+				Background:   colors.Inset(),
+				BorderWidth:  1,
+				BorderColor:  colors.Border(),
+				Gap:          6,
+			}
+		},
+		Children: []core.Node{
+			// Step header + percentage / elapsed
+			core.View{
+				Style: core.Style{
+					Direction:      core.Row,
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifySpaceBetween,
+					Gap:            8,
+				},
+				Children: []core.Node{
+					core.View{
+						Style: core.Style{
+							Direction:  core.Row,
+							AlignItems: core.AlignCenter,
+							Gap:        6,
+						},
+						Children: []core.Node{
+							ui.Spinner{
+								Size:      13,
+								LineWidth: 2,
+							},
+							core.Text{
+								ContentFunc: func() string {
+									p := get()
+									if p.StepIndex > 0 && p.StepTotal > 0 {
+										return fmt.Sprintf("Step %d/%d · %s", p.StepIndex, p.StepTotal, p.StepLabel)
+									}
+									if p.StepLabel != "" {
+										return p.StepLabel
+									}
+									return "Working..."
+								},
+								StyleFunc: func() core.Style {
+									return ui.TypeCaption.Merge(core.Style{
+										Color:      colors.Text(),
+										FontWeight: core.FontWeightSemibold,
+									})
+								},
+							},
+						},
+					},
+					core.Text{
+						ContentFunc: func() string {
+							p := get()
+							var parts []string
+							if !p.Indeterminate {
+								pct := p.Percent
+								if pct < 0 {
+									pct = 0
+								}
+								if pct > 100 {
+									pct = 100
+								}
+								parts = append(parts, fmt.Sprintf("%.0f%%", pct))
+							}
+							if p.Elapsed > 0 {
+								parts = append(parts, lpruntime.FormatDuration(p.Elapsed))
+							}
+							return strings.Join(parts, " · ")
+						},
+						StyleFunc: func() core.Style {
+							return ui.TypeCaption.Merge(core.Style{Color: colors.Muted()})
+						},
+					},
+				},
+			},
+			// Progress bar
+			ui.Progress{
+				Value: func() float32 {
+					return get().Percent
+				},
+				Indeterminate: func() bool {
+					return get().Indeterminate
+				},
+				LabelFunc: func() string {
+					return get().StepLabel
+				},
+				Style: core.Style{Width: core.Pct(100)},
+			},
+			// Live detail line (e.g. package count, downloaded/cached, active script)
+			core.Show{
+				When: func() bool { return get().Detail != "" },
+				Then: func(cx *core.Scope) core.Node {
+					return core.Text{
+						ContentFunc: func() string { return get().Detail },
+						StyleFunc: func() core.Style {
+							return ui.TypeCaption.Merge(core.Style{Color: colors.Text()})
+						},
+					}
+				},
+			},
+			// Completed steps trail
+			core.Show{
+				When: func() bool { return len(get().Completed) > 0 },
+				Then: func(cx *core.Scope) core.Node {
+					return core.Text{
+						ContentFunc: func() string {
+							done := get().Completed
+							lines := make([]string, 0, len(done))
+							for _, item := range done {
+								lines = append(lines, "✓ "+item)
+							}
+							return strings.Join(lines, "\n")
+						},
+						StyleFunc: func() core.Style {
+							return core.Style{
+								FontSize:   11,
+								LineHeight: 15,
+								Color:      colors.Muted(),
+							}
+						},
+					}
 				},
 			},
 		},

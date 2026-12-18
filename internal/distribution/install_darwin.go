@@ -64,7 +64,7 @@ func InstallUserSpace(paths platform.Paths, srcBinary, version string) error {
 	_ = os.Remove(filepath.Join(resDir, "AppIcon.png"))
 
 	if version == "" {
-		version = "0.1.4"
+		version = "0.1.5"
 	}
 	plist := FormatMacInfoPlist(version)
 	if err := platform.WriteFileAtomic(filepath.Join(bundleDir, "Contents", "Info.plist"), []byte(plist), 0o644); err != nil {
