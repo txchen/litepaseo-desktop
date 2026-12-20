@@ -1,5 +1,8 @@
 # LitePaseo Desktop
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+
 A lightweight native desktop launcher, lifecycle manager, and protocol-safe runtime updater for **LitePaseo** + **Paseo**, built with pure Go and [NSGo](https://nsgo.dev/) (v0.7.0).
 
 Supports **Linux** (tested on Fedora Workstation GNOME/Wayland) and **macOS** (Apple Silicon & Intel) — **zero `sudo`**, zero Electron, zero FUSE.
@@ -40,3 +43,7 @@ GOOS=darwin GOARCH=arm64 go build ./cmd/litepaseo-desktop
 ```
 
 See [`docs/architecture.md`](./docs/architecture.md) for the complete architecture, lifecycle state machine, and integration contracts.
+
+## License
+
+This project is licensed under [MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`).
